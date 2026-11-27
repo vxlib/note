@@ -1,0 +1,37 @@
+# ops-collect Ansible 示例清单
+#
+# 用法：
+#   ansible-playbook -i ansible/inventory.example site.yml
+#
+# 在 Semaphore 中使用时，把本文件作为 File 清单导入（Inventory → File），
+# 指向仓库中的本文件路径即可。
+#
+# 凭据：不要把密码写在这里。
+# Semaphore 通过清单中引用的 Key Store 用户名（ansible_user）关联密钥，
+# 由 Semaphore 在执行时注入私钥或密码。
+
+[opscollect_linux]
+web-01.example.com
+web-02.example.com
+db-01.example.com
+
+[opscollect_windows]
+app-01.example.com
+app-02.example.com
+
+[opscollect:children]
+opscollect_linux
+opscollect_windows
+
+[opscollect_linux:vars]
+ansible_user=opscollect
+ansible_connection=paramiko
+ansible_python_interpreter=/usr/bin/python3
+
+[opscollect_windows:vars]
+ansible_user=opscollect
+ansible_connection=winrm
+ansible_winrm_transport=kerberos
+ansible_port=5986
+ansible_winrm_server_cert_validation=ignore
+ansible_winrm_cert_validation=ignore

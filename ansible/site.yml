@@ -1,0 +1,20 @@
+---
+# ops-collect — 变更前置配置采集（供 Semaphore Ansible 模板调用）
+#
+# 用法：
+#   ansible-playbook -i inventory site.yml
+#   ansible-playbook -i inventory site.yml --limit "web-01"      # 单机试跑
+#   ansible-playbook -i inventory site.yml -e "opscollect_label=CHG-2026-1101"
+#
+# 变量（可在 Semaphore Variable Group 中覆盖）：
+#   opscollect_label           采集标签，建议填变更单号
+#   opscollect_include_secrets 是否采集敏感项（默认 false）
+#   opscollect_fetch_dir       归档回传目录（runner 上的路径）
+#   opscollect_remote_dir      目标主机上的暂存目录
+
+- name: 采集变更前置配置
+  hosts: "{{ opscollect_target | default('all') }}"
+  gather_facts: true
+  become: false
+  roles:
+    - role: opscollect

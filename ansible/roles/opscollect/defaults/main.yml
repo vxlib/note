@@ -1,0 +1,19 @@
+---
+# ops-collect 角色默认参数
+
+# 采集脚本所在目录（唯一源：仓库根 scripts/）
+# role_path = <repo>/ansible/roles/opscollect  →  ../../../scripts = <repo>/scripts
+opscollect_script_dir: "{{ role_path }}/../../../scripts"
+
+# 目标主机上的暂存目录
+opscollect_remote_dir: "{{ '/tmp' if not (ansible_facts['os_family'] | default('') == 'Windows') else 'C:\\Windows\\Temp\\ops-collect' }}"
+
+# 归档回传目录（Semaphore runner 上的本地路径）
+opscollect_fetch_dir: "{{ playbook_dir }}/../../artifacts"
+
+# 采集标签（建议填变更单号，便于归档对应）
+opscollect_label: "change"
+
+# 是否包含敏感项（私钥、shadow 口令、BitLocker 恢复密钥等）
+# 生产默认关闭；确需采集时通过 Variable Group 在 Semaphore 中显式开启
+opscollect_include_secrets: false

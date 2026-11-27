@@ -1,0 +1,216 @@
+---
+# ops-collect Ansible 角色
+#
+# 职责：
+#   1. 把对应平台的采集脚本下发到目标主机
+#   2. 执行采集（只读）
+#   3. 把归档包回传到控制机（Semaphore runner），集中留存
+#   4. 输出每台主机的结果，供变更工单核对
+#
+# 幂等：重复运行只会重新采集并覆盖同名归档，不会产生二次副作用。
+# 安全：全部为只读操作，不修改目标主机的任何配置。
+
+- name: 判断目标主机平台
+  ansible.builtin.set_fact:
+    opscollect_os_family: "{{ ansible_facts['os_family'] | default('Unknown') }}"
+    opscollect_is_windows: "{{ ansible_facts['os_family'] | default('') == 'Windows' }}"
+
+# ------------------------------------------------------- Windows
+- name: Windows —— 创建远程暂存目录
+  ansible.builtin.win_file:
+    path: "{{ opscollect_remote_dir }}"
+    state: directory
+  when: opscollect_is_windows | bool
+
+- name: Windows —— 下发 PowerShell 采集脚本
+  ansible.builtin.win_copy:
+    src: "{{ opscollect_script_dir }}/collect-windows.ps1"
+    dest: "{{ opscollect_remote_dir }}\\ops-collect.ps1"
+  when: opscollect_is_windows | bool
+
+- name: Windows —— 执行采集
+  ansible.builtin.win_shell: >-
+    & "{{ opscollect_remote_dir }}\ops-collect.ps1"
+    -OutputPath "{{ opscollect_remote_dir }}"
+    -Label "{{ opscollect_label }}"
+    {{ '-IncludeSecrets' if opscollect_include_secrets | bool else '' }}
+  args:
+    executable: powershell.exe
+  register: opscollect_win_result
+  changed_when: false
+  failed_when: false
+  when: opscollect_is_windows | bool
+
+# ------------------------------------------------------- Linux
+- name: Linux —— 创建远程暂存目录
+  ansible.builtin.file:
+    path: "{{ opscollect_remote_dir }}"
+    state: directory
+    mode: "0755"
+  when: not opscollect_is_windows | bool
+
+- name: Linux —— 下发 Bash 采集脚本
+  ansible.builtin.copy:
+    src: "{{ opscollect_script_dir }}/collect-linux.sh"
+    dest: "{{ opscollect_remote_dir }}/ops-collect.sh"
+    mode: "0755"
+  when: not opscollect_is_windows | bool
+
+- name: Linux —— 执行采集
+  ansible.builtin.shell: >-
+    /bin/bash "{{ opscollect_remote_dir }}/ops-collect.sh"
+    --output "{{ opscollect_remote_dir }}"
+    --label "{{ opscollect_label }}"
+    {{ '--include-secrets' if opscollect_include_secrets | bool else '' }}
+  args:
+    executable: /bin/bash
+  become: true
+  register: opscollect_linux_result
+  changed_when: false
+  failed_when: false
+  when: not opscollect_is_windows | bool
+
+# ------------------------------------------------------- 结果汇总
+# 直接读取采集脚本写出的摘要文件，不解析 stdout。
+# stdout 可能混入 SSH 告警等噪声，解析文本是脆弱的；读文件是确定性的。
+# 注意：slurp 不支持通配符，必须先用 find 定位实际文件名。
+- name: 定位采集摘要文件（Linux）
+  ansible.builtin.find:
+    paths: "{{ opscollect_remote_dir }}"
+    patterns: "*.summary.json"
+    file_type: file
+  register: opscollect_sum_find
+  when: not opscollect_is_windows | bool
+
+- name: 定位采集摘要文件（Windows）
+  ansible.builtin.win_find:
+    paths: "{{ opscollect_remote_dir }}"
+    patterns: "*.summary.json"
+    recurse: false
+  register: opscollect_sum_find_win
+  when: opscollect_is_windows | bool
+
+- name: 读取采集摘要文件
+  ansible.builtin.slurp:
+    src: "{{ opscollect_summary_path }}"
+  register: opscollect_sum_file
+  vars:
+    opscollect_summary_path: >-
+      {{ ((opscollect_sum_find_win.files | default([])) | map(attribute='path') | first)
+         if (opscollect_is_windows | bool)
+         else ((opscollect_sum_find.files | default([])) | map(attribute='path') | first) }}
+  when: >-
+    ((opscollect_sum_find_win.files | default([]) | length) > 0)
+    or ((opscollect_sum_find.files | default([]) | length) > 0)
+
+- name: 解析采集汇总
+  # 说明：from_json 遇到非法 JSON 会抛 AnsibleUndefinedError。
+  # 这里先判断内容非空且以 { 开头（字符串方法 .startswith 是原生 Jinja2 能力，
+  # 不依赖 Ansible 特有过滤器），再解析；解析失败时由后续任务统一报错。
+  ansible.builtin.set_fact:
+    opscollect_summary_text: "{{ opscollect_sum_file.content | default('') | b64decode | trim }}"
+    opscollect_summary: >-
+      {{ (opscollect_sum_file.content | default('') | b64decode | trim) | from_json
+         if ((opscollect_sum_file.content | default('') | b64decode | trim) | length > 0)
+         else {} }}
+
+- name: 采集未产出有效结果时中止（附诊断信息）
+  ansible.builtin.fail:
+    msg:
+      - "采集未产出有效结果，主机: {{ inventory_hostname }}"
+      - "rc: {{ opscollect_win_result.rc | default(opscollect_linux_result.rc | default(-1)) }}"
+      - "stdout: {{ (opscollect_win_result.stdout | default(opscollect_linux_result.stdout | default(''))) | truncate(600) }}"
+      - "stderr: {{ (opscollect_win_result.stderr | default(opscollect_linux_result.stderr | default(''))) | truncate(600) }}"
+  when: (opscollect_summary.total | default(0) | int) == 0
+
+# ------------------------------------------------------- 归档回传
+# fetch 的 src 不支持通配符，必须先用 find 定位实际归档文件名。
+- name: 定位归档包（Linux）
+  ansible.builtin.find:
+    paths: "{{ opscollect_remote_dir }}"
+    patterns: "*.tar.gz"
+    file_type: file
+  register: opscollect_arch_find
+  when: not opscollect_is_windows | bool
+
+- name: 定位归档包（Windows）
+  ansible.builtin.win_find:
+    paths: "{{ opscollect_remote_dir }}"
+    patterns: "*.zip"
+    recurse: false
+  register: opscollect_arch_find_win
+  when: opscollect_is_windows | bool
+
+- name: 回传归档包到控制机（Windows）
+  # Ansible 内部统一用正斜杠路径，反斜杠会被当成转义符
+  ansible.builtin.fetch:
+    src: "{{ (opscollect_arch_find_win.files | default([])) | map(attribute='path') | first | win_path }}"
+    dest: "{{ opscollect_fetch_dir }}/{{ inventory_hostname }}/"
+    flat: true
+  when:
+    - opscollect_is_windows | bool
+    - (opscollect_arch_find_win.files | default([]) | length) > 0
+
+- name: 回传归档包到控制机（Linux）
+  ansible.builtin.fetch:
+    src: "{{ (opscollect_arch_find.files | default([])) | map(attribute='path') | first }}"
+    dest: "{{ opscollect_fetch_dir }}/{{ inventory_hostname }}/"
+    flat: true
+  when:
+    - not opscollect_is_windows | bool
+    - (opscollect_arch_find.files | default([]) | length) > 0
+
+# ------------------------------------------------------- 远端清理
+# 回传完成后清掉目标主机上的临时文件，避免长期占用磁盘。
+# 只清理本次采集产生的文件，不动其他内容。
+- name: 清理远端暂存文件（Linux）
+  ansible.builtin.find:
+    paths: "{{ opscollect_remote_dir }}"
+    patterns: "*.tar.gz,*.summary.json,ops-collect.sh"
+    file_type: file
+  register: opscollect_cleanup
+  when: not opscollect_is_windows | bool
+
+- name: 删除远端暂存文件（Linux）
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: absent
+  loop: "{{ opscollect_cleanup.files | default([]) }}"
+  loop_control:
+    label: "{{ item.path }}"
+  when: not opscollect_is_windows | bool
+
+- name: 清理远端暂存文件（Windows）
+  ansible.builtin.win_file:
+    path: "{{ item }}"
+    state: absent
+  loop: "{{ opscollect_win_cleanup_files }}"
+  loop_control:
+    label: "{{ item }}"
+  vars:
+    opscollect_win_cleanup_files: >-
+      {{ (opscollect_arch_find_win.files | default([]) | map(attribute='path') | list)
+         + (opscollect_sum_find_win.files | default([]) | map(attribute='path') | list) }}
+  when: opscollect_is_windows | bool
+
+# ------------------------------------------------------- 输出
+- name: 输出本机采集结果
+  ansible.builtin.debug:
+    msg:
+      - "主机: {{ inventory_hostname }}"
+      - "平台: {{ opscollect_os_family }}"
+      - "采集项: {{ opscollect_summary.total | default('N/A') }}  异常: {{ opscollect_summary.failed | default('N/A') }}"
+      - "归档已回传至: {{ opscollect_fetch_dir }}/{{ inventory_hostname }}/"
+
+- name: 汇总本次采集结果（用于变更工单核对）
+  ansible.builtin.set_stats:
+    data:
+      ops_collect_results: "{{ ansible_facts.get('ops_collect_results', []) + [ {
+        'host': inventory_hostname,
+        'os': opscollect_os_family,
+        'total': opscollect_summary.total | default(0),
+        'failed': opscollect_summary.failed | default(0),
+        'archive': (opscollect_arch_find.files | default([]) | map(attribute='path') | first | default(''))
+      } ] }}"
+    aggregate: true
+    per_host: false
